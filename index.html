@@ -1910,6 +1910,7 @@ service cloud.firestore {
       </div>
       <div class="mb-4">
         <button type="button" onclick="pagoDirectoAlMayorista(currentFileId)" class="btn-ghost w-full solo-admin-accion">Cliente pagó directo al mayorista (sin pasar por caja)</button>
+        <button type="button" onclick="recuperoClienteMayorista(currentFileId)" class="btn-ghost w-full mt-2 solo-admin-accion">Cliente reconoce y paga parte al mayorista (sin tocar su saldo)</button>
         <button type="button" onclick="abrirAjusteValores(currentFileId)" class="btn-ghost w-full mt-2 solo-admin-accion">Modificar valores del file (venta / neto) — ej. se baja un pasajero</button>
       </div>
     </div>
@@ -1944,18 +1945,20 @@ function sinCajaTexto(m){
   // Texto para movimientos que no mueven plata de ninguna caja física.
   if(m.categoria === 'consolidacion') return 'Sin caja (consolidado)';
   if(m.categoria === 'pago-directo-mayorista') return 'Sin caja (pago directo al mayorista)';
+  if(m.categoria === 'recupero-mayorista') return 'Sin caja (cliente pagó al mayorista — recupero)';
   if(m.categoria === 'ajuste-file') return 'Sin caja (ajuste de valores)';
   if(m.categoria === 'transferencia-saldo') return 'Sin caja (saldo a favor aplicado a otro file)';
   return 'Sin caja (saldo a favor)';
 }
 function movTipoLabel(m){
   if(m.categoria === 'ajuste-file') return 'Ajuste';
+  if(m.categoria === 'recupero-mayorista') return 'Recupero';
   if(m.categoria === 'transferencia-saldo') return 'Transferencia de saldo';
   return m.tipo === 'ingreso' ? 'Ingreso' : 'Egreso';
 }
 function movMontoHtml(m){
   // Los ajustes de valores de un file no mueven plata de ninguna caja: se muestran en gris, sin signo.
-  if(m.categoria === 'ajuste-file' || m.categoria === 'transferencia-saldo') return `<span style="color:#6B7280">${fmt(m.monto, m.moneda)}</span>`;
+  if(m.categoria === 'ajuste-file' || m.categoria === 'transferencia-saldo' || m.categoria === 'recupero-mayorista') return `<span style="color:#6B7280">${fmt(m.monto, m.moneda)}</span>`;
   return `<span style="color:${m.tipo==='ingreso'?'var(--green)':'var(--terracotta)'}">${m.tipo==='ingreso'?'+':'-'} ${fmt(m.monto, m.moneda)}</span>`;
 }
 const MONEDAS = ['USD','ARS'];
@@ -3357,7 +3360,7 @@ async function generarComprobante(movId){
       '<td style="padding:8px 0;font-size:14px;">' + r[1] + '</td></tr>';
   }).join('');
 
-  const esAjuste = m.categoria === 'ajuste-file' || m.categoria === 'transferencia-saldo';
+  const esAjuste = m.categoria === 'ajuste-file' || m.categoria === 'transferencia-saldo' || m.categoria === 'recupero-mayorista';
   const montoColor = esAjuste ? '#6B7280' : (m.tipo === 'ingreso' ? '#15803D' : '#B91C1C');
   const montoTexto = esAjuste ? fmt(m.monto, m.moneda) : ((m.tipo === 'ingreso' ? '+ ' : '- ') + fmt(m.monto, m.moneda));
 
@@ -5704,6 +5707,37 @@ function guardarAjusteValores(){
   toast('Valores modificados y registrados en el historial.', 'success');
 }
 
+function recuperoClienteMayorista(fileId){
+  const f = state.files.find(x=>x.id===fileId);
+  if(!f) return;
+  if(!f.mayorista){ toast('Este file no tiene un mayorista asignado.', 'error'); return; }
+  const pendienteMay = Math.max(redondear2(f.saldoMayorista), 0);
+  if(pendienteMay <= 0){ toast('Este file no tiene saldo pendiente con el mayorista.', 'info'); return; }
+  const input = prompt(
+    `¿Cuánto depositó el cliente directamente a ${f.mayorista} como reconocimiento (sin pasar por una caja de Ondina)?\n\n` +
+    `Baja SOLO lo que le debemos a ${f.mayorista}. El saldo del cliente no se toca (queda como está, por ej. consolidado). ` +
+    `El resto lo pagan ustedes con un "Pago" normal desde una caja.\n\n` +
+    `Monto depositado (máx. ${fmt(pendienteMay, f.moneda)}):`
+  );
+  if(input === null) return;
+  const monto = redondear2(parseFloat(input));
+  if(isNaN(monto) || monto <= 0){ toast('Ingresá un monto válido.', 'error'); return; }
+  if(monto > pendienteMay){ toast(`Solo se le debe ${fmt(pendienteMay, f.moneda)} a ${f.mayorista}.`, 'error'); return; }
+  const mov = {
+    id: Date.now(),
+    fecha: todayStr(),
+    fileId: f.id,
+    fileNo: f.fileNo,
+    concepto: `Cliente reconoce y paga a ${f.mayorista} (recupero, sin pasar por Ondina) — File #${f.fileNo} (${clienteNombreCompleto(f)})`,
+    monto, moneda: f.moneda, tipo: 'ajuste', caja: null, categoria: 'recupero-mayorista'
+  };
+  aplicarEfectoMov(mov);
+  state.movs.push(mov);
+  save();
+  openDetail(f.id);
+  toast(`Registrado: ${fmt(monto, f.moneda)} pagados por el cliente a ${f.mayorista}. Quedan ${fmt(Math.max(f.saldoMayorista,0), f.moneda)} por pagar.`, 'success');
+}
+
 function pagoDirectoAlMayorista(fileId){
   const f = state.files.find(x=>x.id===fileId);
   if(!f) return;
@@ -5933,6 +5967,7 @@ function revertirEfectoMov(m){
     f.saldoMayorista += m.monto;
   }
   if(m.categoria === 'devolucion-cliente') f.saldoCliente -= m.monto;
+  if(m.categoria === 'recupero-mayorista') f.saldoMayorista = redondear2(f.saldoMayorista + m.monto);
   if(m.categoria === 'transferencia-saldo') f.saldoCliente = redondear2(f.saldoCliente + (m.lado === 'salida' ? -m.monto : m.monto));
   if(m.categoria === 'ajuste-file'){
     // Deshace el cambio de valores: vuelve venta/neto y los saldos a como estaban antes del ajuste.
@@ -5974,6 +6009,7 @@ function aplicarEfectoMov(m){
     f.saldoMayorista -= m.monto;
   }
   if(m.categoria === 'devolucion-cliente') f.saldoCliente += m.monto;
+  if(m.categoria === 'recupero-mayorista') f.saldoMayorista = redondear2(f.saldoMayorista - m.monto);
   if(m.categoria === 'transferencia-saldo') f.saldoCliente = redondear2(f.saldoCliente + (m.lado === 'salida' ? m.monto : -m.monto));
   if(m.categoria === 'ajuste-file'){
     f.precioVenta = redondear2(f.precioVenta + (m.deltaVenta || 0));
@@ -6066,7 +6102,7 @@ function openEditMovModal(id){
     cajaWrap.classList.add('hidden');
   }
 
-  if(m.categoria === 'cobro' || m.categoria === 'pago' || m.categoria === 'credito-mayorista' || m.categoria === 'credito-cliente' || m.categoria === 'pago-directo-mayorista' || m.categoria === 'devolucion-cliente'){
+  if(m.categoria === 'cobro' || m.categoria === 'pago' || m.categoria === 'credito-mayorista' || m.categoria === 'credito-cliente' || m.categoria === 'pago-directo-mayorista' || m.categoria === 'recupero-mayorista' || m.categoria === 'devolucion-cliente'){
     info.textContent = 'Este movimiento está asociado a un file. Si cambiás el monto, el saldo pendiente del file se ajustará automáticamente.';
   } else {
     info.textContent = '';
