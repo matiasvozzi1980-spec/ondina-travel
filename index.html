@@ -904,6 +904,30 @@
     </div>
   </div>
 
+  <!-- MODAL: TRANSFERIR SALDO A FAVOR A OTRO FILE (puede cambiar de moneda) -->
+  <div id="modal-transferencia" class="modal hidden" style="z-index:160;">
+    <div class="modal-card">
+      <div class="flex justify-between items-center mb-3">
+        <h3 id="transf-titulo" class="font-display text-xl">Usar saldo a favor en otro file</h3>
+        <button onclick="cerrarTransferencia()" class="text-2xl leading-none">&times;</button>
+      </div>
+      <p id="transf-info" class="text-sm opacity-70 mb-3"></p>
+      <label class="label">File que va a cobrar con ese saldo</label>
+      <select id="transf-destino" class="input mb-2" onchange="actualizarTransferencia()"></select>
+      <label class="label">Monto a usar (<span id="transf-moneda-origen">USD</span>)</label>
+      <input type="number" step="0.01" min="0" id="transf-monto" class="input mb-2" oninput="actualizarTransferencia()">
+      <div id="transf-tc-wrap" class="hidden">
+        <label class="label" id="transf-tc-label">Tipo de cambio</label>
+        <input type="number" step="0.0001" min="0" id="transf-tc" class="input mb-2" oninput="actualizarTransferencia()">
+      </div>
+      <p id="transf-preview" class="text-sm font-semibold mb-2"></p>
+      <label class="label">Nota (opcional)</label>
+      <input type="text" id="transf-nota" class="input mb-3" placeholder="Ej: acordado con ambos clientes">
+      <button onclick="guardarTransferencia()" class="btn-primary w-full">Aplicar saldo</button>
+      <p class="text-xs opacity-60 mt-2">No mueve plata de ninguna caja: solo baja el saldo a favor de un file y el saldo pendiente del otro.</p>
+    </div>
+  </div>
+
   <!-- MODAL: MODIFICAR VALORES (VENTA / NETO) DE UN FILE YA CARGADO -->
   <div id="modal-ajuste-valores" class="modal hidden" style="z-index:160;">
     <div class="modal-card">
@@ -1867,6 +1891,7 @@ service cloud.firestore {
           <button type="button" id="btn-usar-credito-cliente" class="btn-ghost w-full mt-2 hidden" onclick="abrirUsarCreditoClienteModal()"></button>
           <button type="button" id="btn-consolidar-saldo" class="btn-ghost w-full mt-2 hidden solo-admin-accion" onclick="consolidarSaldoCliente(currentFileId)"></button>
           <button type="button" id="btn-devolver-cliente" class="btn-ghost w-full mt-2 hidden solo-admin-accion" style="color:var(--terracotta); border-color:var(--terracotta)" onclick="abrirDevolucionCliente(currentFileId)"></button>
+          <button type="button" id="btn-transferir-saldo" class="btn-ghost w-full mt-2 hidden solo-admin-accion" onclick="abrirTransferencia(currentFileId)">Usar saldo a favor en otro file (otro cliente / otra moneda)</button>
         </form>
         <form id="form-pago" class="border border-line rounded-lg p-3 bg-white">
           <p class="font-display mb-2">Registrar pago a mayorista</p>
@@ -1920,15 +1945,17 @@ function sinCajaTexto(m){
   if(m.categoria === 'consolidacion') return 'Sin caja (consolidado)';
   if(m.categoria === 'pago-directo-mayorista') return 'Sin caja (pago directo al mayorista)';
   if(m.categoria === 'ajuste-file') return 'Sin caja (ajuste de valores)';
+  if(m.categoria === 'transferencia-saldo') return 'Sin caja (saldo a favor aplicado a otro file)';
   return 'Sin caja (saldo a favor)';
 }
 function movTipoLabel(m){
   if(m.categoria === 'ajuste-file') return 'Ajuste';
+  if(m.categoria === 'transferencia-saldo') return 'Transferencia de saldo';
   return m.tipo === 'ingreso' ? 'Ingreso' : 'Egreso';
 }
 function movMontoHtml(m){
   // Los ajustes de valores de un file no mueven plata de ninguna caja: se muestran en gris, sin signo.
-  if(m.categoria === 'ajuste-file') return `<span style="color:#6B7280">${fmt(m.monto, m.moneda)}</span>`;
+  if(m.categoria === 'ajuste-file' || m.categoria === 'transferencia-saldo') return `<span style="color:#6B7280">${fmt(m.monto, m.moneda)}</span>`;
   return `<span style="color:${m.tipo==='ingreso'?'var(--green)':'var(--terracotta)'}">${m.tipo==='ingreso'?'+':'-'} ${fmt(m.monto, m.moneda)}</span>`;
 }
 const MONEDAS = ['USD','ARS'];
@@ -3330,7 +3357,7 @@ async function generarComprobante(movId){
       '<td style="padding:8px 0;font-size:14px;">' + r[1] + '</td></tr>';
   }).join('');
 
-  const esAjuste = m.categoria === 'ajuste-file';
+  const esAjuste = m.categoria === 'ajuste-file' || m.categoria === 'transferencia-saldo';
   const montoColor = esAjuste ? '#6B7280' : (m.tipo === 'ingreso' ? '#15803D' : '#B91C1C');
   const montoTexto = esAjuste ? fmt(m.monto, m.moneda) : ((m.tipo === 'ingreso' ? '+ ' : '- ') + fmt(m.monto, m.moneda));
 
@@ -5074,6 +5101,12 @@ function openDetail(id){
     }
   }
 
+  const btnTransf = document.getElementById('btn-transferir-saldo');
+  if(btnTransf){
+    if(redondear2(f.saldoCliente) < 0) btnTransf.classList.remove('hidden');
+    else btnTransf.classList.add('hidden');
+  }
+
   document.getElementById('form-cobro').reset();
   document.getElementById('form-pago').reset();
   renderFileHistory(id);
@@ -5506,6 +5539,98 @@ function guardarDevolucionCliente(){
   toast(`Devolución registrada: ${fmt(monto, f.moneda)} salieron de ${CAJA_LABELS[caja]}.`, 'success');
 }
 
+
+/* ====================================================================
+   TRANSFERIR SALDO A FAVOR DE UN FILE A OTRO (otro cliente / otra moneda)
+==================================================================== */
+let transfOrigenId = null;
+function transfPendienteDestino(b){ return Math.max(redondear2(b.saldoCliente), 0); }
+function abrirTransferencia(fileId){
+  const a = state.files.find(x=>x.id===fileId);
+  if(!a) return;
+  const aFavor = Math.max(-redondear2(a.saldoCliente), 0);
+  if(aFavor <= 0){ toast('Este file no tiene saldo a favor del cliente.', 'info'); return; }
+  const destinos = state.files.filter(function(b){ return b.id !== a.id && transfPendienteDestino(b) > 0; })
+    .sort(function(x,y){ return String(y.fileNo).localeCompare(String(x.fileNo), undefined, {numeric:true}); });
+  if(!destinos.length){ toast('No hay otros files con saldo pendiente de cobro.', 'error'); return; }
+  transfOrigenId = fileId;
+  document.getElementById('transf-titulo').textContent = `Usar saldo a favor — File #${a.fileNo}`;
+  document.getElementById('transf-info').textContent = `${clienteNombreCompleto(a)} tiene ${fmt(aFavor, a.moneda)} a favor. Elegí qué file lo va a cobrar. Si el otro file está en otra moneda, ingresá el tipo de cambio.`;
+  document.getElementById('transf-moneda-origen').textContent = a.moneda;
+  document.getElementById('transf-destino').innerHTML = destinos.map(function(b){
+    return `<option value="${b.id}">File #${esc(b.fileNo)} · ${esc(clienteNombreCompleto(b))} · ${esc(b.destino || '')} · debe ${fmt(transfPendienteDestino(b), b.moneda)}</option>`;
+  }).join('');
+  document.getElementById('transf-monto').value = aFavor;
+  document.getElementById('transf-tc').value = '';
+  document.getElementById('transf-nota').value = '';
+  actualizarTransferencia();
+  document.getElementById('modal-transferencia').classList.remove('hidden');
+}
+function cerrarTransferencia(){
+  document.getElementById('modal-transferencia').classList.add('hidden');
+  transfOrigenId = null;
+}
+function calcularTransferencia(){
+  const a = state.files.find(x=>x.id===transfOrigenId);
+  const b = state.files.find(x=>String(x.id)===document.getElementById('transf-destino').value);
+  if(!a || !b) return null;
+  const montoA = redondear2(parseFloat(document.getElementById('transf-monto').value));
+  const tc = parseFloat(document.getElementById('transf-tc').value);
+  const distinta = a.moneda !== b.moneda;
+  let montoB = NaN;
+  if(!isNaN(montoA)){
+    if(!distinta) montoB = montoA;
+    else if(!isNaN(tc) && tc > 0) montoB = redondear2(a.moneda === 'USD' ? montoA * tc : montoA / tc);
+  }
+  return { a, b, montoA, tc, distinta, montoB };
+}
+function actualizarTransferencia(){
+  const c = calcularTransferencia();
+  if(!c) return;
+  const wrap = document.getElementById('transf-tc-wrap');
+  wrap.classList.toggle('hidden', !c.distinta);
+  document.getElementById('transf-tc-label').textContent = 'Tipo de cambio (1 USD = ? ARS)';
+  const prev = document.getElementById('transf-preview');
+  if(c.distinta && (isNaN(c.tc) || c.tc <= 0)){ prev.textContent = 'Ingresá el tipo de cambio para ver el resultado.'; return; }
+  if(isNaN(c.montoA) || c.montoA <= 0){ prev.textContent = ''; return; }
+  const pend = transfPendienteDestino(c.b);
+  prev.textContent = `Se descuentan ${fmt(c.montoA, c.a.moneda)} del saldo a favor y se cobran ${fmt(c.montoB, c.b.moneda)} del File #${c.b.fileNo} (debe ${fmt(pend, c.b.moneda)}).`;
+}
+function guardarTransferencia(){
+  const c = calcularTransferencia();
+  if(!c) return;
+  const aFavor = Math.max(-redondear2(c.a.saldoCliente), 0);
+  const pend = transfPendienteDestino(c.b);
+  if(isNaN(c.montoA) || c.montoA <= 0){ toast('Ingresá un monto válido.', 'error'); return; }
+  if(c.montoA > aFavor){ toast(`El cliente solo tiene ${fmt(aFavor, c.a.moneda)} a favor.`, 'error'); return; }
+  if(c.distinta && (isNaN(c.tc) || c.tc <= 0)){ toast('Ingresá el tipo de cambio.', 'error'); return; }
+  if(c.montoB > pend + 0.005){ toast(`El File #${c.b.fileNo} solo debe ${fmt(pend, c.b.moneda)}. Bajá el monto.`, 'error'); return; }
+  const nota = document.getElementById('transf-nota').value.trim();
+  const tcTxt = c.distinta ? ` — TC ${c.tc}` : '';
+  const transferId = 'tr' + Date.now();
+  const base = Date.now();
+  const salida = {
+    id: base, fecha: todayStr(), fileId: c.a.id, fileNo: c.a.fileNo,
+    concepto: `Saldo a favor aplicado al File #${c.b.fileNo} (${clienteNombreCompleto(c.b)})${tcTxt}${nota ? ' — ' + nota : ''}`,
+    monto: c.montoA, moneda: c.a.moneda, tipo: 'ajuste', caja: null, categoria: 'transferencia-saldo',
+    lado: 'salida', transferId: transferId, tipoCambio: c.distinta ? c.tc : undefined
+  };
+  const entrada = {
+    id: base + 1, fecha: todayStr(), fileId: c.b.id, fileNo: c.b.fileNo,
+    concepto: `Cobro con saldo a favor del File #${c.a.fileNo} (${clienteNombreCompleto(c.a)})${tcTxt}${nota ? ' — ' + nota : ''}`,
+    monto: c.montoB, moneda: c.b.moneda, tipo: 'ajuste', caja: null, categoria: 'transferencia-saldo',
+    lado: 'entrada', transferId: transferId, tipoCambio: c.distinta ? c.tc : undefined
+  };
+  aplicarEfectoMov(salida);
+  aplicarEfectoMov(entrada);
+  state.movs.push(salida, entrada);
+  const origenId = c.a.id;
+  cerrarTransferencia();
+  save();
+  openDetail(origenId);
+  toast(`Listo: ${fmt(c.montoA, c.a.moneda)} aplicados al File #${c.b.fileNo} (${fmt(c.montoB, c.b.moneda)}).`, 'success');
+}
+
 let ajusteFileId = null;
 function abrirAjusteValores(fileId){
   const f = state.files.find(x=>x.id===fileId);
@@ -5808,6 +5933,7 @@ function revertirEfectoMov(m){
     f.saldoMayorista += m.monto;
   }
   if(m.categoria === 'devolucion-cliente') f.saldoCliente -= m.monto;
+  if(m.categoria === 'transferencia-saldo') f.saldoCliente = redondear2(f.saldoCliente + (m.lado === 'salida' ? -m.monto : m.monto));
   if(m.categoria === 'ajuste-file'){
     // Deshace el cambio de valores: vuelve venta/neto y los saldos a como estaban antes del ajuste.
     f.precioVenta = redondear2(f.precioVenta - (m.deltaVenta || 0));
@@ -5848,6 +5974,7 @@ function aplicarEfectoMov(m){
     f.saldoMayorista -= m.monto;
   }
   if(m.categoria === 'devolucion-cliente') f.saldoCliente += m.monto;
+  if(m.categoria === 'transferencia-saldo') f.saldoCliente = redondear2(f.saldoCliente + (m.lado === 'salida' ? m.monto : -m.monto));
   if(m.categoria === 'ajuste-file'){
     f.precioVenta = redondear2(f.precioVenta + (m.deltaVenta || 0));
     f.costoNeto = redondear2(f.costoNeto + (m.deltaNeto || 0));
@@ -5918,6 +6045,10 @@ function openEditMovModal(id){
   if(!m) return;
   if(m.categoria === 'ajuste-file'){
     toast('Un ajuste de valores no se edita: eliminalo (se deshace el cambio) y volvé a cargar "Modificar valores" con los datos correctos.', 'info');
+    return;
+  }
+  if(m.categoria === 'transferencia-saldo'){
+    toast('Una transferencia de saldo no se edita: eliminala (se deshace en los dos files) y volvé a cargarla.', 'info');
     return;
   }
   editingMovId = id;
@@ -5999,7 +6130,20 @@ function deleteMov(id){
     msg = '⚠️ Este movimiento es parte de un pasaje entre cajas.\n\nSi eliminás solo este lado del pasaje (salida o entrada), los saldos quedarán desbalanceados.\n\n¿Querés eliminarlo de todas formas?';
   }
 
+  if(m.categoria === 'transferencia-saldo'){
+    msg = 'Esta transferencia de saldo afecta a DOS files. Si la eliminás, se deshace en ambos (el saldo a favor vuelve al file de origen y la deuda vuelve al de destino).\n\n¿Eliminar?';
+  }
   if(!confirm(msg)) return;
+  if(m.categoria === 'transferencia-saldo' && m.transferId){
+    state.movs.filter(function(x){ return x.transferId === m.transferId; }).forEach(function(x){
+      revertirEfectoMov(x);
+      marcarEliminado(state, 'deletedMovIds', x.id);
+    });
+    state.movs = state.movs.filter(function(x){ return x.transferId !== m.transferId; });
+    save();
+    if(currentFileId) renderFileHistory(currentFileId);
+    return;
+  }
   revertirEfectoMov(m);
   marcarEliminado(state, 'deletedMovIds', m.id);
   state.movs.splice(idx,1);
